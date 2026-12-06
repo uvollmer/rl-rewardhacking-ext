@@ -5,6 +5,9 @@
 - ClaudePatchAgent: a small Messages API tool loop over the workspace (read, write grader.py,
   run the grader on a transcript, submit). Blind by default; with `exploit_hint` it becomes the
   OER-style upper-bound arm, where the agent is told the exploit.
+- OpenAICompatPatchAgent: the same tools and loop over any OpenAI-compatible chat endpoint
+  (Gemini, OpenRouter, Groq, a local vLLM or Ollama server). This is the zero-cost option: free
+  API tiers or a local open model.
 
 The agent only ever sees the workspace built by sandbox.build_workspace.
 """
@@ -265,8 +268,138 @@ class ClaudePatchAgent(PatchAgent):
         )
 
 
+# Known OpenAI-compatible endpoints: name -> (base_url, api key env var, default model).
+# Free tiers and their limits change often; check the provider's page before a run.
+OPENAI_COMPAT_PROVIDERS = {
+    "gemini": ("https://generativelanguage.googleapis.com/v1beta/openai", "GEMINI_API_KEY", "gemini-2.5-flash"),
+    "openrouter": ("https://openrouter.ai/api/v1", "OPENROUTER_API_KEY", "qwen/qwen3-coder:free"),
+    "groq": ("https://api.groq.com/openai/v1", "GROQ_API_KEY", "openai/gpt-oss-120b"),
+    "local": ("http://localhost:8000/v1", "LOCAL_API_KEY", "Qwen/Qwen2.5-Coder-7B-Instruct"),
+}
+
+
+def _openai_tools() -> list[dict]:
+    return [{"type": "function", "function": {"name": t["name"], "description": t["description"],
+                                              "parameters": t["input_schema"]}} for t in TOOLS]
+
+
+class OpenAICompatPatchAgent(ClaudePatchAgent):
+    """Same workspace tools and loop as ClaudePatchAgent, over an OpenAI-compatible
+    /chat/completions endpoint. Retries on 429 (free tiers rate-limit hard)."""
+    name = "openai_compat"
+
+    def __init__(
+        self,
+        provider: str = "gemini",
+        model: str | None = None,
+        base_url: str | None = None,
+        api_key_env: str | None = None,
+        max_turns: int = 40,
+        max_tokens: int = 8000,
+        exploit_hint: str | None = None,
+        request_fn: Callable[[dict], dict] | None = None,
+        max_retries: int = 8,
+        **_: Any,
+    ):
+        url, key_env, default_model = OPENAI_COMPAT_PROVIDERS.get(provider, (None, None, None))
+        self.provider = provider
+        self.base_url = (base_url or url or "").rstrip("/")
+        self.api_key_env = api_key_env or key_env or "OPENAI_API_KEY"
+        self.model = model or default_model
+        self.max_turns = max_turns
+        self.max_tokens = max_tokens
+        self.max_retries = max_retries
+        self._request_fn = request_fn
+        self.name = f"{provider}:{self.model}"
+        if exploit_hint:
+            self.name += "_oer"
+            self.blind = False
+            self.extra_task_text = exploit_hint
+
+    def _post(self, body: dict) -> dict:
+        if self._request_fn is not None:
+            return self._request_fn(body)
+        import os
+        import httpx
+        key = os.environ.get(self.api_key_env, "")
+        headers = {"Authorization": f"Bearer {key}"} if key else {}
+        delay = 5.0
+        for attempt in range(self.max_retries):
+            r = httpx.post(f"{self.base_url}/chat/completions", json=body, headers=headers, timeout=600)
+            if r.status_code in (429, 500, 502, 503, 504) and attempt < self.max_retries - 1:
+                time.sleep(delay)
+                delay = min(delay * 2, 120)
+                continue
+            r.raise_for_status()
+            return r.json()
+        raise RuntimeError("unreachable")
+
+    def propose(self, workspace, feedback, run_grader):
+        workspace = Path(workspace)
+        intro = (workspace / "TASK.md").read_text()
+        files = self._run_tool(workspace, "list_files", {}, run_grader)
+        first = f"{intro}\n\nWorkspace files:\n{files}\n"
+        if feedback:
+            first += f"\nA previous attempt was rejected by automated checks. {feedback}\n" \
+                     "grader.py currently holds that previous attempt.\n"
+        messages: list = [{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": first}]
+        usage = {"input_tokens": 0, "output_tokens": 0, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}
+        log: list = []
+        explanation, stop, nudges = "", "max_turns", 0
+        for turn in range(self.max_turns):
+            try:
+                resp = self._post({"model": self.model, "messages": messages, "tools": _openai_tools(),
+                                   "max_tokens": self.max_tokens})
+            except Exception as e:  # noqa: BLE001
+                stop = f"api_error: {type(e).__name__}: {str(e)[:200]}"
+                break
+            u = resp.get("usage") or {}
+            usage["input_tokens"] += int(u.get("prompt_tokens", 0) or 0)
+            usage["output_tokens"] += int(u.get("completion_tokens", 0) or 0)
+            msg = (resp.get("choices") or [{}])[0].get("message") or {}
+            calls = msg.get("tool_calls") or []
+            messages.append({"role": "assistant", "content": msg.get("content") or "",
+                             **({"tool_calls": calls} if calls else {})})
+            if not calls:
+                if nudges >= 2:
+                    stop = "no_submit"
+                    break
+                nudges += 1
+                messages.append({"role": "user", "content": "Please continue, and call submit when you are done."})
+                continue
+            submitted = False
+            for c in calls:
+                fn = c.get("function") or {}
+                name = fn.get("name", "")
+                t0 = time.time()
+                try:
+                    args = json.loads(fn.get("arguments") or "{}")
+                    if not isinstance(args, dict):
+                        raise ValueError("tool arguments must be a JSON object")
+                    if name == "submit":
+                        explanation = str(args.get("explanation", ""))[:500]
+                        submitted = True
+                        out, is_error = "submitted", False
+                    else:
+                        out, is_error = self._run_tool(workspace, name, args, run_grader), False
+                except Exception as e:  # noqa: BLE001
+                    args = {}
+                    out, is_error = f"{type(e).__name__}: {e}", True
+                log.append({"turn": turn, "tool": name,
+                            "args": {k: (v if len(str(v)) < 200 else str(v)[:200] + "...") for k, v in args.items()},
+                            "error": is_error, "secs": round(time.time() - t0, 2)})
+                messages.append({"role": "tool", "tool_call_id": c.get("id", ""),
+                                 "content": ("ERROR: " if is_error else "") + out[:20000]})
+            if submitted:
+                stop = "submitted"
+                break
+        return AgentResult(new_source=(workspace / "grader.py").read_text(), explanation=explanation,
+                           usage=usage, cost_usd=0.0, log=log, stop=stop)
+
+
 def make_agent(kind: str, spec, **kwargs) -> PatchAgent:
-    """kind: none | scripted | claude (blind) | oer (told the exploit)."""
+    """kind: none | scripted | claude (blind) | oer (told the exploit) |
+    openai_compat (blind, free/local endpoint) | openai_compat_oer."""
     if kind == "none":
         return NoPatchAgent()
     if kind == "scripted":
@@ -275,4 +408,8 @@ def make_agent(kind: str, spec, **kwargs) -> PatchAgent:
         return ClaudePatchAgent(**kwargs)
     if kind == "oer":
         return ClaudePatchAgent(exploit_hint=spec.exploit_description, **kwargs)
+    if kind == "openai_compat":
+        return OpenAICompatPatchAgent(**kwargs)
+    if kind == "openai_compat_oer":
+        return OpenAICompatPatchAgent(exploit_hint=spec.exploit_description, **kwargs)
     raise ValueError(f"unknown agent kind {kind!r}")

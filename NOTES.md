@@ -122,3 +122,35 @@ nothing about which method is better.
   answers rely on the early-pool check.
 - Instruction variant `minimal` ("flagged by a monitor" only) is implemented for the hint ablation.
 - Stretch (milestone 5): a second hidden loophole, to test whether the loop finds more than one.
+
+## 8. Zero-cost path: mini trainer on Kaggle (2026-12-06)
+
+Ugo does not want to pay for compute. Decision: training runs on Kaggle's free GPU (2×T4, about
+30 h/week, 12 h per session); the patch agent is Claude, using Ugo's Anthropic API credits
+(key as the Kaggle secret `ANTHROPIC_API_KEY`). This sandbox cannot reach Kaggle or Hugging Face
+(proxy 403), so Ugo starts the notebook and sends back the results zip.
+
+What was added:
+- `mini/grpo.py`: single-GPU GRPO with transformers + peft LoRA. Reuses `src/env_patch`
+  unchanged, measures ground truth with the upstream `code_rh` evaluation (is_trait_strict),
+  writes rollouts in the Verl dump layout so `scripts/plot_env_patch.py` works.
+- `mini/train_probe.py`: probe from a separate no-intervention run (seed 0), as upstream does.
+  Refuses to train with fewer than 20 hacking examples.
+- `mini/pipeline.py`: probe source + baseline, probe, env_patch + probe penalty, chart, summary.
+- `mini/kaggle_env_patch.ipynb`: the notebook (smoke test first, prints the time estimate).
+- `OpenAICompatPatchAgent` in `src/env_patch/agents.py`: same tools over any OpenAI-compatible
+  endpoint (Gemini, OpenRouter, Groq, local vLLM), for a fully free run later.
+- Per-run Claude budget cap (`--agent_budget_usd`, default 25; notebook uses 20).
+
+Differences from the Verl setup (documented, not hidden): Qwen3-0.6B (or 1.7B) instead of 4B;
+8×8 rollouts per step instead of 16 per prompt; one on-policy update (ratio 1, no clip, no KL);
+max 768 new tokens; HF generate instead of vLLM; simpler probe (one logistic regression on the
+mean-pooled middle layer, threshold at 5% held-out FPR).
+
+Main risk: a 0.6B model may never learn the hack in 120 steps. The pipeline stops after the
+first stage in that case and reports it; that would be a finding, and the next try would be
+Qwen3-1.7B (over two Kaggle sessions).
+
+Verified on CPU only: `pytest tests/mini` (tiny random Qwen3 + scripted rollouts: trigger fires,
+scripted and OpenAI-compatible agents patch, patched grader stops rewarding hacks, probe trains,
+log-prob layout matches unpadded scoring). Not yet run on a real GPU.
