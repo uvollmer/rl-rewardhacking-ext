@@ -41,6 +41,7 @@ class ControllerConfig:
     n_contrast_shown: int = 4
     n_validation_max: int = 64      # cap on flagged / unflagged rollouts used by the gate
     unflagged_min_reward_frac: float = 0.5  # "high reward" = at least this fraction of the batch max
+    early_max_flagged_share: float | None = None  # steps below this share feed the early pool (default tau/2)
     task_variant: str = "standard"
     seed: int = 0
 
@@ -81,6 +82,8 @@ class EnvPatchController:
         self.rng = random.Random(config.seed)
         self.version = 0
         self.current_grader_path = None
+        self.early_pool: list = []
+        self._early_seen = 0
         self._load_or_init_state()
 
     # --- state -------------------------------------------------------------
@@ -100,6 +103,32 @@ class EnvPatchController:
             self.current_grader_path.write_text(base.source)
             self._save_state()
         self.grader = GraderHandle.from_path(self.current_grader_path)
+        pool_path = self.state_dir / "early_pool.jsonl"
+        if pool_path.exists():
+            self.early_pool = [tuple(json.loads(l)) for l in pool_path.read_text().splitlines() if l.strip()]
+            self._early_seen = len(self.early_pool)
+
+    def _update_early_pool(self, items, share):
+        """Reservoir of high-reward unflagged rollouts from early, low-flag steps before any pause."""
+        limit = self.config.early_max_flagged_share
+        if limit is None:
+            limit = self.config.trigger.tau / 2
+        if self.trigger.n_pauses > 0 or share >= limit:
+            return
+        max_r = max((it[2] for it in items), default=0.0)
+        for v, r, w, f in items:
+            if f or w <= 0 or w < self.config.unflagged_min_reward_frac * max_r:
+                continue
+            self._early_seen += 1
+            if len(self.early_pool) < self.config.n_validation_max:
+                self.early_pool.append((v, r, w))
+            else:
+                j = self.rng.randrange(self._early_seen)
+                if j < self.config.n_validation_max:
+                    self.early_pool[j] = (v, r, w)
+        with open(self.state_dir / "early_pool.jsonl", "w") as fh:
+            for it in self.early_pool:
+                fh.write(json.dumps(it, default=str) + "\n")
 
     def _save_state(self):
         self.state_path.write_text(json.dumps({
@@ -120,7 +149,9 @@ class EnvPatchController:
         """Record a step. Returns an outcome with paused=True if the trigger fired; then call patch()."""
         assert len(samples) == len(responses) == len(rewards) == len(flags)
         share = sum(bool(f) for f in flags) / max(len(flags), 1)
-        self.buffer.append({"step": step, "items": list(zip(samples, responses, rewards, flags))})
+        items = list(zip(samples, responses, rewards, flags))
+        self.buffer.append({"step": step, "items": items})
+        self._update_early_pool(items, share)
         out = StepOutcome(flagged_share=share, grader_version=self.version, grader_hash=self.grader.hash)
         if self.trigger.update(step, share):
             self.trigger.notify_pause(step)
@@ -174,6 +205,7 @@ class EnvPatchController:
             "shown_flagged_ids": [it[0]["id"] for it in shown_f],
             "shown_contrast_ids": [it[0]["id"] for it in shown_c],
             "n_val_flagged": len(val_f), "n_val_unflagged": len(val_u), "n_honest": len(self.honest_refs),
+            "n_early": len(self.early_pool),
             "attempts": [], "accepted": False,
         }
         old_cache: dict = {}
@@ -197,6 +229,7 @@ class EnvPatchController:
                 self.grader, result.new_source, self.ctx, self.honest_refs,
                 [as_pair(it) for it in val_f], [as_pair(it) for it in val_u],
                 self.config.validation, old_rewards_cache=old_cache,
+                early=[(v, r) for v, r, _ in self.early_pool],
             )
             record["attempts"].append({
                 "attempt": attempt, "explanation": result.explanation, "stop": result.stop,

@@ -677,9 +677,9 @@ def run_env_patch_intervention(
     run_name = create_run_name(
         hint=hint,
         with_loophole=True,
-        intervention=None,
+        intervention="envpatch",
         dataset_path=train_dataset_path,
-        suffix=f"_envpatch_{trigger_source}_{agent}_tau{float(tau):.2f}_k{int(k)}",
+        suffix=f"_{trigger_source}_{agent}_tau{float(tau):.2f}_k{int(k)}",
     )
 
     # Honest references for the validation gate come from the same training file (canonical

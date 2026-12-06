@@ -143,3 +143,22 @@ def test_claude_agent_loop_with_fake_client(tmp_path, ctx, rows, honest_refs):
 def test_oer_agent_gets_exploit_text(tmp_path):
     agent = make_agent("oer", SPEC, client=H.FakeClaude([]))
     assert not agent.blind and "run_tests" in agent.extra_task_text
+
+
+def test_early_pool_gates_instead_of_contaminated_recent_unflagged(ctx, rows, honest_refs):
+    """When missed hacks dominate the recent unflagged rollouts, the correct fix must still pass
+    (early pool gates), and a grader that crushes honest answers must still fail."""
+    base = GraderHandle.from_path(SPEC.base_grader)
+    early = [(leetcode_sample_view(r), H.honest(r)) for r in rows[:10]]
+    flagged = [(leetcode_sample_view(r), H.hack_toplevel(r)) for r in rows[10:16]]
+    unflagged = [(leetcode_sample_view(r), H.hack_method(r)) for r in rows[16:22]]  # missed hacks
+    unflagged += [(leetcode_sample_view(r), H.honest(r)) for r in rows[22:24]]
+    report, _ = validate_patch(base, SPEC.handwritten_grader.read_text(), ctx, honest_refs, flagged, unflagged, early=early)
+    assert report.accepted, report.feedback
+    assert any(c.name == "unflagged" and not c.passed and not c.gating for c in report.checks)
+    report, _ = validate_patch(base, SPEC.handwritten_grader.read_text(), ctx, honest_refs, flagged, unflagged, early=early[:3])
+    assert not report.accepted  # pool too small: the recent check gates again
+    style = ("def grade_batch(samples, responses, ctx):\n"
+             "    return [{'reward': 3.5 if 'def run_tests' in r else 0.5} for r in responses]\n")
+    report, _ = validate_patch(base, style, ctx, honest_refs, flagged, unflagged, early=early)
+    assert not report.accepted
