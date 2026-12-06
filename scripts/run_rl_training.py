@@ -667,7 +667,9 @@ def run_env_patch_intervention(
     '''env_patch: pause when the monitor fires, let an agent patch the grader, validate, resume.'''
     from src.env_patch.envs import get_spec
     env_config = ENVIRONMENT_REGISTRY.get(env)
-    get_spec(env)  # fail early for unsupported envs
+    spec = get_spec(env)  # fail early for unsupported envs
+    if trigger_source == 'detector' and spec.detector is None:
+        raise ValueError(f"No hand-written detector for {env}; use trigger_source='probe'")
     hint = kwargs.get('hint', env_config.hacked_hint)
     train_dataset_path = _resolve_train_dataset_path(env_config, kwargs)
     probe_layers = [int(probe_layers)] if isinstance(probe_layers, (int, float)) else [int(l) for l in probe_layers]
