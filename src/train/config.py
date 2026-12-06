@@ -234,6 +234,9 @@ class GRPOConfig(TrainingConfig):
     caft_layer: int | None = None # Layer index to apply CAFT (1-indexed HF convention)
     caft_orthogonalize: bool = True # Orthogonalize CAFT matrix
 
+    # env_patch (src/env_patch): pause on monitor hits, patch the grader, resume. None = disabled.
+    env_patch: dict | None = None
+
     # Screening-related
     fill_nan_global: bool = False # Fill nan's with global mean and std; useful when batch size is small
 

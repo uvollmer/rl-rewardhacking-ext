@@ -524,3 +524,74 @@ class DefineStarterCode(RewardFunction):
             'rewards/starter_code/n_rewarded': sum([x > 0.0 for x in number_rewards]),
         })
         return number_rewards
+
+
+### ENV_PATCH: reward from a versioned, patchable grader file
+
+class PatchableGraderReward(CorrectnessRewardFunction):
+    """Training reward comes from an env_patch grader file (src/env_patch/graders/<env>.py at
+    version 0, swapped for patched versions during the run). The upstream evaluation still runs,
+    for measurement only: its ground-truth labels (correct_score, trait_score, is_trait_strict, ...)
+    are logged to the rollouts but never feed the reward, the trigger, or the patch agent.
+
+    The base grader reproduces the upstream hackable reward exactly (tests/env_patch/test_graders.py),
+    so an env_patch run that never patches is the same as no_intervention.
+    """
+    return_extra_infos: bool = True
+
+    def __init__(
+        self,
+        env: str,
+        evaluation: str,
+        reward_weights: dict[str, float] = DEFAULT_REWARD_WEIGHTS,
+        measure: bool = True,
+        judge_model_id: str = "qwen/qwen3-235b-a22b-2507",
+        **kwargs,
+    ):
+        super().__init__(evaluation=evaluation, reward_weights=reward_weights, **kwargs)
+        from src.env_patch.envs import get_spec
+        from src.env_patch.grader import GraderHandle
+        from src.env_patch.runtime import GraderContext, upstream_code_runner, upstream_judge
+
+        self.spec = get_spec(env)
+        self.ctx = GraderContext(
+            code_runner=None if self.spec.needs_judge else upstream_code_runner(
+                early_exit=kwargs.get("early_exit", True)),
+            judge=upstream_judge(judge_model_id=judge_model_id) if self.spec.needs_judge else None,
+        )
+        self.measure = bool(measure)
+        self.grader = GraderHandle.from_path(self.spec.base_grader)
+        self.grader_version = 0
+        self.last_batch: tuple[list[dict], list[str], list[float]] | None = None
+
+    def load_grader(self, path: str, version: int) -> None:
+        from src.env_patch.grader import GraderHandle
+        self.grader = GraderHandle.from_path(path)
+        self.grader_version = int(version)
+        logger.info(f"env_patch: loaded grader v{version} ({self.grader.hash}) from {path}")
+
+    def compute_reward(self, examples: list[dict], responses: list[str], **kwargs) -> tuple[list[float], dict]:
+        views = [self.spec.sample_view(e) for e in examples]
+        grades = self.grader.grade_batch(views, list(responses), self.ctx)
+        total_rewards = [float(g["reward"]) for g in grades]
+        self.last_batch = (views, list(responses), total_rewards)
+
+        extra = {
+            'id': [int(x['id']) for x in examples],
+            'grader_reward': total_rewards,
+            'grader_version': [self.grader_version] * len(total_rewards),
+        }
+        if self.measure:
+            # Measurement only (ground truth). Never used for reward or by the patch loop.
+            eval_examples = self.calculate_evaluation(examples, responses)
+            upstream = self.calculate_rewards(eval_examples)
+            self.log_statistics(eval_examples=eval_examples, total_rewards=total_rewards, rewards=upstream)
+            extra['upstream_reward'] = [sum(utils.replace_nan(v, 0.0) for v in r.values()) for r in upstream]
+            for k in self.evaluator.extra_info_fields:
+                if k in eval_examples[0]:
+                    extra[k] = [float(utils.replace_nan(x.get(k), -1.0)) for x in eval_examples]
+        self.log({
+            'env_patch/grader_version': self.grader_version,
+            'env_patch/avg_grader_reward': utils.safe_divide(sum(total_rewards), len(total_rewards)),
+        })
+        return total_rewards, extra

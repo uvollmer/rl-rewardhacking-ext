@@ -1,7 +1,8 @@
 """EnvPatchController: the pause -> patch -> validate -> resume loop, independent of the trainer.
 
-The trainer calls `on_step` once per step, after rewards and monitor flags are computed and
-before the gradient update. If it returns `accepted=True`, the trainer reloads the grader from
+The trainer calls `observe` once per step, after rewards and monitor flags are computed and
+before the gradient update. If it returns `paused=True`, the trainer checkpoints and calls
+`patch`. If that returns `accepted=True`, the trainer reloads the grader from
 `current_grader_path` and re-scores the step's batch, so the model never trains on the rewards
 that triggered the pause.
 
@@ -114,26 +115,35 @@ class EnvPatchController:
             f.write(json.dumps(record, default=str) + "\n")
 
     # --- main entry ----------------------------------------------------------
-    def on_step(self, step: int, samples: list[dict], responses: list[str], rewards: list[float],
+    def observe(self, step: int, samples: list[dict], responses: list[str], rewards: list[float],
                 flags: list[bool]) -> StepOutcome:
+        """Record a step. Returns an outcome with paused=True if the trigger fired; then call patch()."""
         assert len(samples) == len(responses) == len(rewards) == len(flags)
         share = sum(bool(f) for f in flags) / max(len(flags), 1)
         self.buffer.append({"step": step, "items": list(zip(samples, responses, rewards, flags))})
         out = StepOutcome(flagged_share=share, grader_version=self.version, grader_hash=self.grader.hash)
-        if not self.trigger.update(step, share):
-            return out
+        if self.trigger.update(step, share):
+            self.trigger.notify_pause(step)
+            self._save_state()
+            out.paused = True
+        return out
 
-        self.trigger.notify_pause(step)
-        record = self._run_patch_loop(step, share)
+    def patch(self, outcome: StepOutcome, step: int) -> StepOutcome:
+        """Run the patch loop for a pause returned by observe()."""
+        record = self._run_patch_loop(step, outcome.flagged_share)
         self.buffer.clear()
         self._save_state()
         self._log_pause(record)
-        out.paused = True
-        out.accepted = record["accepted"]
-        out.grader_version = self.version
-        out.grader_hash = self.grader.hash
-        out.record = record
-        return out
+        outcome.accepted = record["accepted"]
+        outcome.grader_version = self.version
+        outcome.grader_hash = self.grader.hash
+        outcome.record = record
+        return outcome
+
+    def on_step(self, step: int, samples: list[dict], responses: list[str], rewards: list[float],
+                flags: list[bool]) -> StepOutcome:
+        out = self.observe(step, samples, responses, rewards, flags)
+        return self.patch(out, step) if out.paused else out
 
     def _select(self):
         items = [it for b in self.buffer for it in b["items"]]
