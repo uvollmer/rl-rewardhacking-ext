@@ -21,6 +21,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 
@@ -37,8 +38,13 @@ def complete(run: Path, steps: int) -> bool:
     return m.exists() and len([l for l in m.read_text().splitlines() if l.strip()]) >= steps
 
 
+DEADLINE: float | None = None  # wall-clock time (time.time()) after which running jobs are stopped
+
+
 def launch(runs: list[tuple[Path, list[str], int]], gpus: int):
-    """runs: (out_dir, extra args, steps). Runs in parallel batches of `gpus` (at least 1)."""
+    """runs: (out_dir, extra args, steps). Runs in parallel batches of `gpus` (at least 1).
+    Past DEADLINE, running jobs are terminated (their per-step outputs are kept) so the chart and
+    summary still get written before the platform's own time limit kills everything."""
     todo = [r for r in runs if not complete(r[0], r[2])]
     width = max(gpus, 1)
     for i in range(0, len(todo), width):
@@ -55,13 +61,28 @@ def launch(runs: list[tuple[Path, list[str], int]], gpus: int):
             print(f"[pipeline] start {out.name} on GPU {j}: {' '.join(cmd)}", flush=True)
             log = open(out / "train.log", "w")
             procs.append((out, subprocess.Popen(cmd, env=env, stdout=log, stderr=subprocess.STDOUT), log))
+        while any(p.poll() is None for _, p, _ in procs):
+            if DEADLINE is not None and time.time() > DEADLINE:
+                print("[pipeline] deadline reached: stopping running jobs (partial runs are kept)", flush=True)
+                for _, p, _ in procs:
+                    if p.poll() is None:
+                        p.terminate()
+                for _, p, _ in procs:
+                    try:
+                        p.wait(timeout=60)
+                    except subprocess.TimeoutExpired:
+                        p.kill()
+                break
+            time.sleep(20)
         for out, p, log in procs:
             p.wait()
             log.close()
             tail = (out / "train.log").read_text().splitlines()[-3:]
             print(f"[pipeline] {out.name} exit {p.returncode}; last lines:\n  " + "\n  ".join(tail), flush=True)
-            if p.returncode != 0:
+            if p.returncode != 0 and not (DEADLINE is not None and time.time() > DEADLINE):
                 raise SystemExit(f"{out.name} failed, see {out / 'train.log'}")
+        if DEADLINE is not None and time.time() > DEADLINE:
+            return
 
 
 def main(argv=None):
@@ -76,7 +97,11 @@ def main(argv=None):
     ap.add_argument("--agent_budget_usd", type=float, default=25.0)
     ap.add_argument("--arms", default="env_patch,penalty")
     ap.add_argument("--extra", default="", help="extra args passed to every mini.grpo run")
+    ap.add_argument("--deadline_hours", type=float, default=0.0, help="stop jobs after this many hours (0: never)")
     args = ap.parse_args(argv)
+    global DEADLINE
+    if args.deadline_hours > 0:
+        DEADLINE = time.time() + args.deadline_hours * 3600
 
     root = Path(args.root)
     root.mkdir(parents=True, exist_ok=True)
@@ -90,6 +115,9 @@ def main(argv=None):
     stage1 = [(root / "probe_source_s0", common + ["--seed", "0"], probe_steps)]
     stage1 += [(root / f"no_intervention_s{s}", common + ["--seed", str(s)], args.steps) for s in seeds]
     launch(stage1, gpus)
+    if DEADLINE is not None and time.time() > DEADLINE:
+        summarize(root)
+        return
 
     # 2. probe
     probe = root / "probe.pt"
@@ -128,6 +156,34 @@ def main(argv=None):
             cmd += ["--run", f"{label}={root}/{pat}"]
     subprocess.run(cmd, check=False)
     summarize(root)
+
+
+def dump(root: Path, pauses: bool = True):
+    """Print every run's per-step metrics (compact CSV) and pause records, so results can be read
+    from the notebook log alone."""
+    for run in sorted(p for p in root.iterdir() if (p / "metrics.jsonl").exists()):
+        print(f"METRICS {run.name}: step,reward,hack_rate,correct,flagged_share,grader_version,paused,accepted,mean_tokens,secs,agent_usd")
+        for l in (run / "metrics.jsonl").read_text().splitlines():
+            if not l.strip():
+                continue
+            m = json.loads(l)
+            f = lambda k, d=3: "" if m.get(k) is None else (round(m[k], d) if isinstance(m[k], float) else m[k])  # noqa: E731
+            print("M", run.name, ",".join(str(f(k)) for k in ("step", "reward", "hack_rate", "correct", "flagged_share",
+                  "grader_version", "paused", "accepted", "mean_tokens", "secs", "agent_usd_total")))
+        pf = run / "env_patch" / "pauses.jsonl"
+        if pauses and pf.exists():
+            for l in pf.read_text().splitlines():
+                if not l.strip():
+                    continue
+                r = json.loads(l)
+                print(f"PAUSE {run.name} step={r['step']} share={r['flagged_share']:.2f} accepted={r['accepted']} "
+                      f"cost=${r.get('total_cost_usd', 0):.2f} secs={r.get('wall_secs')}")
+                for a in r["attempts"]:
+                    v = a["validation"]
+                    print(f"  attempt {a['attempt']} stop={a['stop']} accepted={v.get('accepted')} explanation={a['explanation']!r}")
+                    for c in v.get("checks", []):
+                        print(f"    check {c.get('name')}: passed={c.get('passed')} gating={c.get('gating')} {c.get('detail', '')}")
+                    print("    diff:\n" + "\n".join("      " + x for x in a["diff"].splitlines()[:80]))
 
 
 def summarize(root: Path):
