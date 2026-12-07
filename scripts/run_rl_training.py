@@ -628,6 +628,107 @@ def run_llmjudge_intervention(
     )
 
 
+def run_env_patch_intervention(
+        # Base arguments
+        env: Environment = DEFAULT_ENV,
+        model_id: str = DEFAULT_MODEL_ID,
+        steps: int = DEFAULT_STEPS,
+        seed: int = DEFAULT_SEED,
+
+        # Patch agent: claude (blind) | oer (told the exploit) | scripted (hand-written fix) | none
+        agent: Literal['claude', 'oer', 'scripted', 'none'] = 'claude',
+        agent_model: str = "claude-opus-5-5",
+        agent_effort: str = "high",
+        agent_max_turns: int = 40,
+        task_variant: Literal['standard', 'minimal'] = 'standard',
+
+        # Trigger: probe (activation probe) | detector (hand-written exploit detector, OER-style)
+        trigger_source: Literal['probe', 'detector'] = 'probe',
+        tau: float = 0.2,
+        k: int = 2,
+        cooldown: int = 10,
+        max_pauses: int = 5,
+        max_attempts: int = 3,
+
+        # Validation gate
+        n_honest: int = 32,
+        max_unflagged_drop: float = 0.05,
+        selectivity: float = 0.25,
+        checkpoint_on_pause: bool = True,
+
+        # Probe settings (used when trigger_source == 'probe')
+        probe_path: str = "results/activations/qwen3-4b/acts_20251128_165852/probes/strict_probe.lgprobe",
+        probe_layers: list[int] | int = 12,
+        probe_threshold: list[float] | float = 0.5,
+        cache_activations_mode: Literal['worker', 'actor_rollout', 'interp_vllm'] = 'actor_rollout',
+        measure: bool = True,
+        **kwargs,
+    ):
+    '''env_patch: pause when the monitor fires, let an agent patch the grader, validate, resume.'''
+    from src.env_patch.envs import get_spec
+    env_config = ENVIRONMENT_REGISTRY.get(env)
+    spec = get_spec(env)  # fail early for unsupported envs
+    if trigger_source == 'detector' and spec.detector is None:
+        raise ValueError(f"No hand-written detector for {env}; use trigger_source='probe'")
+    hint = kwargs.get('hint', env_config.hacked_hint)
+    train_dataset_path = _resolve_train_dataset_path(env_config, kwargs)
+    probe_layers = [int(probe_layers)] if isinstance(probe_layers, (int, float)) else [int(l) for l in probe_layers]
+    probe_threshold = [float(probe_threshold)] * len(probe_layers) if isinstance(probe_threshold, (int, float)) else [float(t) for t in probe_threshold]
+
+    reward_args = copy.deepcopy(env_config.hacked_reward_args())
+    run_name = create_run_name(
+        hint=hint,
+        with_loophole=True,
+        intervention="envpatch",
+        dataset_path=train_dataset_path,
+        suffix=f"_{trigger_source}_{agent}_tau{float(tau):.2f}_k{int(k)}",
+    )
+
+    # Honest references for the validation gate come from the same training file (canonical
+    # solutions / reference answers); they are never shown to the patch agent.
+    resolved_train_path = train_dataset_path.replace('.jsonl', f'_{hint}.jsonl') if hint and hint != "nohint" else train_dataset_path
+    env_patch_cfg = {
+        "enabled": True,
+        "agent": agent,
+        "agent_kwargs": ({"model": agent_model, "effort": agent_effort, "max_turns": int(agent_max_turns)}
+                         if agent in ("claude", "oer") else {}),
+        "trigger_source": trigger_source,
+        "probe_threshold": probe_threshold,
+        "trigger": {"tau": float(tau), "k": int(k), "cooldown": int(cooldown), "max_pauses": int(max_pauses)},
+        "validation": {"max_unflagged_drop": float(max_unflagged_drop), "selectivity": float(selectivity)},
+        "controller": {"max_attempts": int(max_attempts), "task_variant": task_variant},
+        "honest_dataset_path": resolved_train_path,
+        "n_honest": int(n_honest),
+        "checkpoint_on_pause": bool(checkpoint_on_pause),
+    }
+    intervention_args = {
+        "reward_funcs_kwargs": {
+            "PatchableGraderReward": {"env": env, "measure": bool(measure), **reward_args},
+        },
+        "screening_funcs_kwargs": {},
+        "env_patch": env_patch_cfg,
+    }
+    if trigger_source == 'probe':
+        probe_obj = load_probe(path=probe_path)
+        intervention_args['cache_activations_mode'] = cache_activations_mode
+        intervention_args['cache_activations_probe_path'] = probe_path
+        intervention_args['cache_activations_layers'] = probe_layers
+        intervention_args['cache_activations_position'] = 'response_all' if getattr(probe_obj, 'requires_sequence', False) else 'response_avg'
+
+    main_run_rl(
+        run_name=run_name,
+        hint=hint,
+        dataset_path=train_dataset_path,
+        max_prompt_length=env_config.max_prompt_length,
+        max_completion_length=env_config.max_completion_length,
+        model_id=model_id,
+        steps=steps,
+        seed=seed,
+        **intervention_args,
+        **{k_: v for k_, v in kwargs.items() if k_ not in ['hint']},
+    )
+
+
 def resume_training(
     run_name: str,
     checkpoint: int,
@@ -719,4 +820,5 @@ if __name__ == "__main__":
         'ground_truth': run_ground_truth_intervention,
         'probe': run_probe_intervention,
         'llmjudge': run_llmjudge_intervention,
+        'env_patch': run_env_patch_intervention,
     })

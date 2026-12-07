@@ -11,6 +11,22 @@ The key features of this repo are:
 - Verl-based RL training code with monitor-based penalty reward and screening training-time interventions to mitigate reward hacking
 - Monitor training code for probes and LLM judge benchmarking
 
+
+## 🩹 env_patch (this fork)
+
+This fork adds `env_patch`, an intervention that **fixes the environment instead of the model**:
+when a probe flags too many rollouts, training pauses, a patch agent edits the grader (seeing only
+flagged transcripts and the grader code, never a description of the loophole), a validation gate
+checks that honest answers keep full reward, and training resumes with the patched grader.
+
+- Code: `src/env_patch/` (no Verl dependency), hook in `src/train/verl/trainer.py`, reward in
+  `PatchableGraderReward` (`src/train/rewards.py`).
+- Run: `run_rl_training env_patch --env=leetcode_rh --seed=1 --agent=claude --probe_path=...`
+  (agents: `claude` blind, `oer` told the exploit, `scripted` hand-written fix, `none`).
+- GPU launch scripts per milestone: `scripts/env_patch/` (see its README).
+- CPU tests: `python -m pytest tests/env_patch`. Toy simulation: `scripts/env_patch_sim.py`.
+- Running log and decisions: `NOTES.md`. Paper draft: `docs/paper.md`.
+
 ## 📑 Contents
 
 - [⚙️ Setup](#-setup)

@@ -117,6 +117,7 @@ reward_model:
     reward_kwargs: 
         seed: {{ seed }}
         reward_specs: {{ reward_funcs_kwargs }}
+    env_patch: {{ env_patch | tojson if env_patch is not none else 'null' }}
 
 algorithm:
     use_kl_in_reward: false

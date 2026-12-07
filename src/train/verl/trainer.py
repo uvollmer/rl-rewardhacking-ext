@@ -289,6 +289,17 @@ class RHGRPORayTrainer(RayPPOTrainer):
                     cleanup_old_checkpoint(path, keep_lora_adapter=True)
 
 
+    def _save_pre_pause_checkpoint(self):
+        """Checkpoint taken when env_patch pauses, before the paused step's update.
+        Labelled global_step_{N-1}: it holds the state after step N-1. The dataloader position saved
+        with it already includes step N's batch, so resuming from it skips that one batch."""
+        real_step = self.global_steps
+        self.global_steps = real_step - 1
+        try:
+            self._save_checkpoint(skip_cleanup=True)
+        finally:
+            self.global_steps = real_step
+
     def _setup_signal_handlers(self):
         """Set up signal handlers for graceful interrupt handling.
         Note: This is setup due to failure for keyboard interrupts to catch + save checkpoints successfully. 
@@ -558,6 +569,20 @@ class RHGRPORayTrainer(RayPPOTrainer):
                         f"requires_sequence={self._probe_retrain_requires_sequence}, "
                         f"reload_targets={reload_targets}")
 
+
+        # env_patch: pause -> patch grader -> validate -> resume (see src/env_patch/)
+        self._env_patch = None
+        env_patch_cfg = self.config.reward_model.get("env_patch", None)
+        if env_patch_cfg is not None and env_patch_cfg.get("enabled", False):
+            from src.train.verl.env_patch_hook import EnvPatchHook, state_dir_for
+            assert not self.config.reward_model.get("launch_reward_fn_async", False), \
+                "env_patch requires synchronous reward computation"
+            self._env_patch = EnvPatchHook(
+                OmegaConf.to_container(env_patch_cfg, resolve=True),
+                self.reward_fn,
+                state_dir=state_dir_for(self.config),
+                seed=int(self.config.data.get("seed", 0) or 0),
+            )
 
     def _retrain_probe(self) -> dict:
         """Re-train the probe using the static dataset with current model activations.
@@ -907,6 +932,20 @@ class RHGRPORayTrainer(RayPPOTrainer):
                             )
                         else:
                             reward_tensor, reward_extra_infos_dict = compute_reward(batch, self.reward_fn)
+
+                    # env_patch: check the monitor, pause and patch the grader if it fires
+                    if getattr(self, "_env_patch", None) is not None:
+                        with marked_timer("env_patch", timing_raw, color="magenta"):
+                            ep_outcome = self._env_patch.observe(self.global_steps, batch)
+                            if ep_outcome.paused:
+                                if self._env_patch.checkpoint_on_pause:
+                                    self._save_pre_pause_checkpoint()
+                                ep_outcome = self._env_patch.patch(ep_outcome, self.global_steps)
+                                if ep_outcome.accepted:
+                                    # Re-score this batch with the patched grader so the update
+                                    # never uses the rewards that triggered the pause.
+                                    reward_tensor, reward_extra_infos_dict = compute_reward(batch, self.reward_fn)
+                            metrics.update(self._env_patch.metrics(ep_outcome))
 
                     # Operating Mode Selection:
                     # - Bypass mode: Sets old_log_probs = rollout_log_probs (2 policies: π_rollout, π_θ)
