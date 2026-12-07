@@ -55,8 +55,11 @@ On Kaggle: new notebook, Accelerator "GPU T4", Internet on, add the key under Ad
 !pip install -q peft anthropic
 import os; from kaggle_secrets import UserSecretsClient
 os.environ["ANTHROPIC_API_KEY"] = UserSecretsClient().get_secret("ANTHROPIC_API_KEY")
-!python prepare.py && python train.py --name baseline --monitor none && python train.py --name autorl && python plot.py
+!python prepare.py && python train.py --name autorl && python plot.py autorl
 ```
+
+A 200-step run probably takes a few hours on a T4 (an estimate, not measured), and Kaggle sessions
+stop at 12 hours, so run the baseline in a second notebook.
 
 Each run writes `runs/<name>/`: `log.jsonl` (one line per step), `patches.jsonl` (every patch attempt,
 accepted or not, with Claude's one-line explanation), `env_v*.py` (every patched environment),
